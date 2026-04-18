@@ -1,11 +1,12 @@
 """
-Claude Code Server — HTTP REST API using the Messages API with local tool execution.
+Claude Code Server — wraps the local `claude` CLI via claude-agent-sdk.
 
-The agent loop runs on the server. Tools (bash, web_fetch, read_file, write_file)
-are executed locally, making this a "local Claude Code as a service."
+Every message drives an actual Claude Code process, giving access to all
+configured tools, skills (/professor-extractor, etc.), MCP servers, and hooks.
+Conversations are resumed across turns via the session_id returned by the SDK.
 
 Usage:
-    ANTHROPIC_API_KEY=sk-...  SERVER_API_KEY=secret  uvicorn server:app
+    SERVER_API_KEY=secret  uvicorn server:app
 
 Authentication:
     All endpoints (except /v1/health, /v1/info) require:
@@ -22,7 +23,6 @@ Endpoints:
     GET    /v1/info                           Server metadata (no auth)
 """
 
-import asyncio
 import json
 import logging
 import os
@@ -32,8 +32,20 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
-import anthropic
-import httpx
+# ANTHROPIC_API_KEY 若存在会覆盖 settings.json 里的 ANTHROPIC_AUTH_TOKEN 导致 429
+os.environ.pop("ANTHROPIC_API_KEY", None)
+
+from claude_agent_sdk import query
+from claude_agent_sdk.types import (
+    AssistantMessage,
+    ClaudeAgentOptions,
+    ResultMessage,
+    TextBlock,
+    ThinkingBlock,
+    ToolResultBlock,
+    ToolUseBlock,
+    UserMessage,
+)
 from fastapi import Depends, FastAPI, HTTPException, Path as PathParam, Security
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
@@ -51,81 +63,23 @@ logger = logging.getLogger(__name__)
 # Constants
 # ---------------------------------------------------------------------------
 
-MODEL = "claude-opus-4-6"
-MAX_TOKENS = 16384
 SESSION_ID_PATTERN = r"^[a-zA-Z0-9_\-]{8,128}$"
 MAX_MSG_LEN = 100_000
-
-SYSTEM_PROMPT = """\
-You are Claude Code, an AI coding assistant running as a local server.
-You have access to the following tools:
-- bash: Execute any shell command on the local machine
-- web_fetch: Fetch a URL and return its content
-- read_file: Read a local file
-- write_file: Write content to a local file
-
-You can install Python packages with pip, run scripts, and interact with the local filesystem.
-Always be thorough and precise. When asked to extract data or run analysis, complete the task fully."""
-
-TOOLS = [
-    {
-        "name": "bash",
-        "description": "Execute a bash/shell command on the local machine and return stdout+stderr. "
-                       "Use this to run scripts, install packages, create files, etc.",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "command": {"type": "string", "description": "The shell command to execute"},
-                "timeout": {"type": "integer", "description": "Timeout in seconds (default 60)", "default": 60},
-            },
-            "required": ["command"],
-        },
-    },
-    {
-        "name": "web_fetch",
-        "description": "Fetch a URL and return the HTML/text content. "
-                       "Useful for scraping web pages.",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "url": {"type": "string", "description": "The URL to fetch"},
-                "max_bytes": {"type": "integer", "description": "Max response bytes (default 100000)"},
-            },
-            "required": ["url"],
-        },
-    },
-    {
-        "name": "read_file",
-        "description": "Read a local file and return its contents.",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Absolute or relative path to the file"},
-            },
-            "required": ["path"],
-        },
-    },
-    {
-        "name": "write_file",
-        "description": "Write content to a local file.",
-        "input_schema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "Path to write to"},
-                "content": {"type": "string", "description": "Content to write"},
-            },
-            "required": ["path", "content"],
-        },
-    },
-]
+DEFAULT_CWD = os.environ.get("CLAUDE_CWD", os.getcwd())
+PERMISSION_MODE = os.environ.get("CLAUDE_PERMISSION_MODE", "bypassPermissions")
 
 # ---------------------------------------------------------------------------
-# Global state
+# Global state: our session_id → session metadata
 # ---------------------------------------------------------------------------
 
-_client: anthropic.AsyncAnthropic | None = None
-# Sessions: session_id → {"messages": [...], "created_at": float, "status": str}
 _sessions: dict[str, dict] = {}
+# {
+#   "status": "idle" | "running",
+#   "created_at": float,
+#   "cwd": str,
+#   "claude_session_id": str | None,   ← returned by SDK, used to resume
+#   "message_count": int,
+# }
 
 # ---------------------------------------------------------------------------
 # Auth
@@ -149,14 +103,12 @@ def _require_auth(creds: HTTPAuthorizationCredentials = Security(_bearer)) -> No
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _client
-    # Support both ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN (proxy compat)
-    api_key = os.environ.get("ANTHROPIC_AUTH_TOKEN") or os.environ.get("ANTHROPIC_API_KEY")
-    if not api_key:
-        logger.critical("ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN environment variable is required")
-        sys.exit(1)
-    _client = anthropic.AsyncAnthropic(api_key=api_key)
-    logger.info("Claude Code Server ready (model=%s)", MODEL)
+    try:
+        from claude_agent_sdk._cli_version import get_cli_version
+        ver = get_cli_version()
+        logger.info("Claude Code Server ready (CLI version=%s, cwd=%s, permission=%s)", ver, DEFAULT_CWD, PERMISSION_MODE)
+    except Exception:
+        logger.info("Claude Code Server ready (cwd=%s, permission=%s)", DEFAULT_CWD, PERMISSION_MODE)
     yield
 
 
@@ -172,8 +124,8 @@ _allowed_origins = (
 
 app = FastAPI(
     title="Claude Code Server",
-    description="HTTP REST API — Claude with local tool execution",
-    version="2.0.0",
+    description="HTTP REST API backed by the local Claude Code CLI",
+    version="3.0.0",
     lifespan=lifespan,
 )
 
@@ -189,6 +141,11 @@ app.add_middleware(
 # ---------------------------------------------------------------------------
 
 
+class CreateSessionRequest(BaseModel):
+    cwd: str | None = Field(default=None, description="Working directory for this session")
+    permission_mode: str | None = Field(default=None, description="Override permission mode")
+
+
 class MessageRequest(BaseModel):
     content: str = Field(..., min_length=1, max_length=MAX_MSG_LEN)
 
@@ -198,83 +155,17 @@ class SessionOut(BaseModel):
     status: str
     created_at: float
     message_count: int
+    cwd: str
+    claude_session_id: str | None
 
 
 class MessageOut(BaseModel):
     content: str
+    session_id: str | None = None
 
 
 # ---------------------------------------------------------------------------
-# Tool execution
-# ---------------------------------------------------------------------------
-
-
-async def _execute_tool(name: str, tool_input: dict) -> str:
-    if name == "bash":
-        command = tool_input["command"]
-        timeout = int(tool_input.get("timeout", 60))
-        logger.info("[tool:bash] %s", command[:120])
-        try:
-            proc = await asyncio.create_subprocess_shell(
-                command,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=timeout
-            )
-            out = stdout.decode(errors="replace")
-            err = stderr.decode(errors="replace")
-            combined = (out + err).strip()
-            return combined[:20000] if combined else "(no output)"
-        except asyncio.TimeoutError:
-            return f"[timeout after {timeout}s]"
-        except Exception as exc:
-            return f"[error: {exc}]"
-
-    elif name == "web_fetch":
-        url = tool_input["url"]
-        max_bytes = int(tool_input.get("max_bytes", 100_000))
-        logger.info("[tool:web_fetch] %s", url)
-        try:
-            async with httpx.AsyncClient(
-                timeout=30,
-                follow_redirects=True,
-                headers={"User-Agent": "Mozilla/5.0 Chrome/120.0.0.0"},
-            ) as client:
-                resp = await client.get(url)
-                text = resp.text[:max_bytes]
-                return f"[HTTP {resp.status_code}]\n{text}"
-        except Exception as exc:
-            return f"[fetch error: {exc}]"
-
-    elif name == "read_file":
-        path = tool_input["path"]
-        logger.info("[tool:read_file] %s", path)
-        try:
-            with open(path, "r", errors="replace") as f:
-                content = f.read(100_000)
-            return content
-        except Exception as exc:
-            return f"[read error: {exc}]"
-
-    elif name == "write_file":
-        path = tool_input["path"]
-        content = tool_input["content"]
-        logger.info("[tool:write_file] %s (%d bytes)", path, len(content))
-        try:
-            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-            with open(path, "w") as f:
-                f.write(content)
-            return f"[written {len(content)} bytes to {path}]"
-        except Exception as exc:
-            return f"[write error: {exc}]"
-
-    return f"[unknown tool: {name}]"
-
-
-# ---------------------------------------------------------------------------
-# Agent loop (streaming)
+# SSE helper
 # ---------------------------------------------------------------------------
 
 
@@ -282,82 +173,103 @@ def _sse(data: dict) -> str:
     return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
-def _require_client() -> anthropic.AsyncAnthropic:
-    if _client is None:
-        raise HTTPException(status_code=503, detail="Server not initialised")
-    return _client
+# ---------------------------------------------------------------------------
+# Core: drive Claude Code CLI and stream back SSE events
+# ---------------------------------------------------------------------------
 
 
-async def _run_agent_stream(session_id: str, user_content: str) -> AsyncIterator[str]:
+async def _run_claude_stream(our_session_id: str, prompt: str) -> AsyncIterator[str]:
     """
-    Append user message → call Claude → handle tool calls in a loop → stream SSE events.
+    Drive the local `claude` CLI via claude-agent-sdk.
+    If the session has a previous claude_session_id, resume it.
+    Yields SSE-formatted strings.
     """
-    client = _require_client()
-    session = _sessions.get(session_id)
+    session = _sessions.get(our_session_id)
     if session is None:
-        yield _sse({"type": "error", "message": f"Session {session_id} not found"})
+        yield _sse({"type": "error", "message": f"Session {our_session_id} not found"})
         return
 
     session["status"] = "running"
-    messages: list = session["messages"]
-    messages.append({"role": "user", "content": user_content})
+    session["message_count"] += 1
+
+    cwd = session.get("cwd") or DEFAULT_CWD
+    permission = session.get("permission_mode") or PERMISSION_MODE
+    resume_id = session.get("claude_session_id")
+
+    opts = ClaudeAgentOptions(
+        permission_mode=permission,
+        cwd=cwd,
+    )
+    if resume_id:
+        opts.resume = resume_id
+
+    logger.info(
+        "[session:%s] prompt=%s... (resume=%s)",
+        our_session_id[:8],
+        prompt[:80],
+        resume_id,
+    )
+
+    def _extract_tool_result_output(block: ToolResultBlock) -> str:
+        content = block.content
+        if isinstance(content, list):
+            return "\n".join(
+                c.get("text", "") if isinstance(c, dict) else str(c)
+                for c in content
+            )
+        return str(content) if content else ""
 
     try:
-        while True:
-            response = await client.messages.create(
-                model=MODEL,
-                max_tokens=MAX_TOKENS,
-                system=SYSTEM_PROMPT,
-                tools=TOOLS,
-                messages=messages,
-            )
+        async for message in query(prompt=prompt, options=opts):
+            if isinstance(message, AssistantMessage):
+                for block in message.content:
+                    if isinstance(block, TextBlock):
+                        yield _sse({"type": "text", "text": block.text})
 
-            # Emit content blocks as SSE events
-            for block in response.content:
-                if block.type == "text":
-                    yield _sse({"type": "text", "text": block.text})
-                elif block.type == "tool_use":
-                    yield _sse({
-                        "type": "tool_use",
-                        "id": block.id,
-                        "tool": block.name,
-                        "input": block.input,
-                    })
+                    elif isinstance(block, ThinkingBlock):
+                        yield _sse({"type": "thinking", "text": block.thinking})
 
-            messages.append({"role": "assistant", "content": response.content})
+                    elif isinstance(block, ToolUseBlock):
+                        yield _sse({
+                            "type": "tool_use",
+                            "id": block.id,
+                            "tool": block.name,
+                            "input": block.input,
+                        })
 
-            if response.stop_reason == "end_turn":
-                yield _sse({"type": "done", "stop_reason": "end_turn"})
-                break
+            elif isinstance(message, UserMessage):
+                # Tool results arrive as ToolResultBlock inside UserMessage
+                blocks = message.content if isinstance(message.content, list) else []
+                for block in blocks:
+                    if isinstance(block, ToolResultBlock):
+                        yield _sse({
+                            "type": "tool_result",
+                            "tool_use_id": block.tool_use_id,
+                            "is_error": bool(block.is_error),
+                            "output": _extract_tool_result_output(block),
+                        })
 
-            if response.stop_reason == "tool_use":
-                tool_results = []
-                for block in response.content:
-                    if block.type != "tool_use":
-                        continue
-                    result = await _execute_tool(block.name, block.input)
-                    tool_results.append({
-                        "type": "tool_result",
-                        "tool_use_id": block.id,
-                        "content": result,
-                    })
-                    yield _sse({
-                        "type": "tool_result",
-                        "id": block.id,
-                        "tool": block.name,
-                        "output": result[:1000],  # preview in SSE
-                    })
-                messages.append({"role": "user", "content": tool_results})
-            else:
-                yield _sse({"type": "done", "stop_reason": response.stop_reason})
-                break
+            elif isinstance(message, ResultMessage):
+                # Save the claude session_id so the next turn can resume
+                if message.session_id:
+                    session["claude_session_id"] = message.session_id
+                    logger.info(
+                        "[session:%s] claude_session_id=%s",
+                        our_session_id[:8],
+                        message.session_id,
+                    )
+                yield _sse({
+                    "type": "done",
+                    "is_error": message.is_error,
+                    "result": message.result,
+                    "num_turns": message.num_turns,
+                    "total_cost_usd": message.total_cost_usd,
+                    "claude_session_id": message.session_id,
+                })
 
-    except anthropic.APIError:
-        logger.exception("Anthropic API error in agent loop for session %s", session_id)
-        yield _sse({"type": "error", "message": "Upstream API error"})
     except Exception:
-        logger.exception("Unexpected error in agent loop for session %s", session_id)
-        yield _sse({"type": "error", "message": "Internal server error"})
+        logger.exception("Error in claude stream for session %s", our_session_id)
+        yield _sse({"type": "error", "message": "Internal error running Claude Code"})
     finally:
         session["status"] = "idle"
 
@@ -368,13 +280,32 @@ async def _run_agent_stream(session_id: str, user_content: str) -> AsyncIterator
 
 
 @app.post("/v1/sessions", response_model=SessionOut, status_code=201, dependencies=[Depends(_require_auth)])
-async def create_session():
-    """Create a new conversation session."""
+async def create_session(req: CreateSessionRequest = CreateSessionRequest()):
+    """
+    Create a new session.  Optionally specify a working directory and permission mode.
+    The session maintains conversation history across turns by storing the
+    claude_session_id returned by the SDK.
+    """
     sid = str(uuid.uuid4())
     now = time.time()
-    _sessions[sid] = {"messages": [], "created_at": now, "status": "idle"}
-    logger.info("Session created: %s", sid)
-    return SessionOut(id=sid, status="idle", created_at=now, message_count=0)
+    cwd = req.cwd or DEFAULT_CWD
+    _sessions[sid] = {
+        "status": "idle",
+        "created_at": now,
+        "cwd": cwd,
+        "permission_mode": req.permission_mode,
+        "claude_session_id": None,
+        "message_count": 0,
+    }
+    logger.info("Session created: %s (cwd=%s)", sid, cwd)
+    return SessionOut(
+        id=sid,
+        status="idle",
+        created_at=now,
+        message_count=0,
+        cwd=cwd,
+        claude_session_id=None,
+    )
 
 
 @app.get("/v1/sessions", dependencies=[Depends(_require_auth)])
@@ -385,7 +316,9 @@ async def list_sessions():
             "id": sid,
             "status": s["status"],
             "created_at": s["created_at"],
-            "message_count": len(s["messages"]),
+            "message_count": s["message_count"],
+            "cwd": s["cwd"],
+            "claude_session_id": s.get("claude_session_id"),
         }
         for sid, s in _sessions.items()
     ]
@@ -401,7 +334,9 @@ async def get_session(session_id: str = PathParam(..., pattern=SESSION_ID_PATTER
         id=session_id,
         status=s["status"],
         created_at=s["created_at"],
-        message_count=len(s["messages"]),
+        message_count=s["message_count"],
+        cwd=s["cwd"],
+        claude_session_id=s.get("claude_session_id"),
     )
 
 
@@ -423,19 +358,28 @@ async def send_message(
     req: MessageRequest,
     session_id: str = PathParam(..., pattern=SESSION_ID_PATTERN),
 ):
-    """Send a message and block until done. Returns accumulated text."""
+    """
+    Send a message and block until the Claude Code process finishes.
+    Returns the accumulated text response.
+    """
+    if session_id not in _sessions:
+        raise HTTPException(status_code=404, detail="Session not found")
+
     full_text = ""
-    async for chunk in _run_agent_stream(session_id, req.content):
+    claude_session_id = None
+    async for chunk in _run_claude_stream(session_id, req.content):
         if chunk.startswith("data: "):
             try:
                 event = json.loads(chunk[6:])
                 if event.get("type") == "text":
                     full_text += event["text"]
+                elif event.get("type") == "done":
+                    claude_session_id = event.get("claude_session_id")
                 elif event.get("type") == "error":
                     raise HTTPException(status_code=500, detail=event["message"])
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, KeyError):
                 pass
-    return MessageOut(content=full_text)
+    return MessageOut(content=full_text, session_id=claude_session_id)
 
 
 @app.post("/v1/sessions/{session_id}/messages/stream", dependencies=[Depends(_require_auth)])
@@ -448,15 +392,17 @@ async def stream_message(
 
     SSE event shapes:
         {"type": "text",        "text": "..."}
+        {"type": "thinking",    "text": "..."}
         {"type": "tool_use",    "id": "...", "tool": "bash", "input": {...}}
-        {"type": "tool_result", "id": "...", "tool": "bash", "output": "..."}
-        {"type": "done",        "stop_reason": "end_turn"}
+        {"type": "tool_result", "tool_use_id": "...", "is_error": false, "output": "..."}
+        {"type": "done",        "is_error": false, "result": "...", "num_turns": 3,
+                                "total_cost_usd": 0.012, "claude_session_id": "..."}
         {"type": "error",       "message": "..."}
     """
     if session_id not in _sessions:
         raise HTTPException(status_code=404, detail="Session not found")
     return StreamingResponse(
-        _run_agent_stream(session_id, req.content),
+        _run_claude_stream(session_id, req.content),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -469,12 +415,22 @@ async def stream_message(
 
 @app.get("/v1/health")
 def health():
-    return {"status": "ok", "initialized": _client is not None}
+    return {
+        "status": "ok",
+        "sessions": len(_sessions),
+        "default_cwd": DEFAULT_CWD,
+        "permission_mode": PERMISSION_MODE,
+    }
 
 
 @app.get("/v1/info")
 def info():
-    return {"name": "Claude Code Server", "version": "2.0.0", "model": MODEL}
+    return {
+        "name": "Claude Code Server",
+        "version": "3.0.0",
+        "backend": "claude-agent-sdk (local Claude Code CLI)",
+        "default_cwd": DEFAULT_CWD,
+    }
 
 
 # ---------------------------------------------------------------------------
