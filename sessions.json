@@ -1,0 +1,39 @@
+{
+  "fa96e815-7466-4626-be11-c0590f114e6e": {
+    "status": "idle",
+    "created_at": 1776609815.38388,
+    "cwd": "/Users/lijinze/PycharmProject/ai_claude_server",
+    "permission_mode": null,
+    "claude_session_id": "079f698d-6115-4ebe-b555-8fbb96f6872e",
+    "message_count": 1,
+    "history": [
+      {
+        "role": "user",
+        "content": "你好",
+        "timestamp": 1776609825.500246
+      },
+      {
+        "role": "assistant",
+        "content": "你好！有什么我可以帮你的吗？",
+        "timestamp": 1776609834.1047502,
+        "num_turns": 1,
+        "total_cost_usd": 0.1792515
+      }
+    ]
+  },
+  "2af05a30-6366-4186-afe3-19d97cd0e964": {
+    "status": "running",
+    "created_at": 1776609836.5782259,
+    "cwd": "/Users/lijinze/PycharmProject/ai_claude_server",
+    "permission_mode": null,
+    "claude_session_id": null,
+    "message_count": 1,
+    "history": [
+      {
+        "role": "user",
+        "content": "请你查找江苏大学所有教职工的信息，每个教职工的信息有以下几列：学院名，教师名，个人主页url以及个人主页内容。你可以调用本地部署的firecrawl服务去搜索这个学校的机构设置页面url，之后调用school-department-finder这个skill去获得每个学院的师资队伍页面url，接下来调用nextpage-finder以及professor-extractor这两个skill去处理翻页以及教师信息抽取，如果遇到无限debug这种反扒机制请调用tongdun-bypass这个skill。最后请检查所有教职工信息是否有效，例如教职工姓名必须小于等于三个字，最终产出的数据是一个csv文件，文件名是{大学名称}.csv，共四列数据，需要核对一下数据量不能过少，如果数量少于200人，请重新爬取每个学院的教师信息",
+        "timestamp": 1776609851.9202838
+      }
+    ]
+  }
+}

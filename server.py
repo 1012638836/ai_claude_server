@@ -67,6 +67,7 @@ SESSION_ID_PATTERN = r"^[a-zA-Z0-9_\-]{8,128}$"
 MAX_MSG_LEN = 100_000
 DEFAULT_CWD = os.environ.get("CLAUDE_CWD", os.getcwd())
 PERMISSION_MODE = os.environ.get("CLAUDE_PERMISSION_MODE", "bypassPermissions")
+PERSIST_FILE = os.environ.get("SESSIONS_FILE", os.path.join(os.path.dirname(__file__), "sessions.json"))
 
 # ---------------------------------------------------------------------------
 # Global state: our session_id → session metadata
@@ -79,7 +80,33 @@ _sessions: dict[str, dict] = {}
 #   "cwd": str,
 #   "claude_session_id": str | None,   ← returned by SDK, used to resume
 #   "message_count": int,
+#   "history": list[dict],             ← [{role, content, timestamp, ...}]
 # }
+
+
+def _load_sessions() -> None:
+    """Load sessions from disk on startup."""
+    if not os.path.exists(PERSIST_FILE):
+        return
+    try:
+        with open(PERSIST_FILE, "r", encoding="utf-8") as f:
+            data: dict = json.load(f)
+        for sid, s in data.items():
+            s["status"] = "idle"  # reset running state after restart
+            s.setdefault("history", [])
+            _sessions[sid] = s
+        logger.info("Loaded %d sessions from %s", len(_sessions), PERSIST_FILE)
+    except Exception:
+        logger.exception("Failed to load sessions from %s", PERSIST_FILE)
+
+
+def _save_sessions() -> None:
+    """Persist sessions to disk (fire-and-forget, errors are logged)."""
+    try:
+        with open(PERSIST_FILE, "w", encoding="utf-8") as f:
+            json.dump(_sessions, f, ensure_ascii=False, indent=2)
+    except Exception:
+        logger.exception("Failed to save sessions to %s", PERSIST_FILE)
 
 # ---------------------------------------------------------------------------
 # Auth
@@ -103,6 +130,7 @@ def _require_auth(creds: HTTPAuthorizationCredentials = Security(_bearer)) -> No
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    _load_sessions()
     try:
         from claude_agent_sdk._cli_version import get_cli_version
         ver = get_cli_version()
@@ -192,6 +220,10 @@ async def _run_claude_stream(our_session_id: str, prompt: str) -> AsyncIterator[
     session["status"] = "running"
     session["message_count"] += 1
 
+    # Persist user message
+    session["history"].append({"role": "user", "content": prompt, "timestamp": time.time()})
+    _save_sessions()
+
     cwd = session.get("cwd") or DEFAULT_CWD
     permission = session.get("permission_mode") or PERMISSION_MODE
     resume_id = session.get("claude_session_id")
@@ -220,10 +252,12 @@ async def _run_claude_stream(our_session_id: str, prompt: str) -> AsyncIterator[
         return str(content) if content else ""
 
     try:
+        accumulated_text = ""
         async for message in query(prompt=prompt, options=opts):
             if isinstance(message, AssistantMessage):
                 for block in message.content:
                     if isinstance(block, TextBlock):
+                        accumulated_text += block.text
                         yield _sse({"type": "text", "text": block.text})
 
                     elif isinstance(block, ThinkingBlock):
@@ -258,6 +292,15 @@ async def _run_claude_stream(our_session_id: str, prompt: str) -> AsyncIterator[
                         our_session_id[:8],
                         message.session_id,
                     )
+                # Persist assistant message
+                session["history"].append({
+                    "role": "assistant",
+                    "content": accumulated_text,
+                    "timestamp": time.time(),
+                    "num_turns": message.num_turns,
+                    "total_cost_usd": message.total_cost_usd,
+                })
+                _save_sessions()
                 yield _sse({
                     "type": "done",
                     "is_error": message.is_error,
@@ -296,8 +339,10 @@ async def create_session(req: CreateSessionRequest = CreateSessionRequest()):
         "permission_mode": req.permission_mode,
         "claude_session_id": None,
         "message_count": 0,
+        "history": [],
     }
     logger.info("Session created: %s (cwd=%s)", sid, cwd)
+    _save_sessions()
     return SessionOut(
         id=sid,
         status="idle",
@@ -326,6 +371,7 @@ async def list_sessions():
 
 @app.get("/v1/sessions/{session_id}", response_model=SessionOut, dependencies=[Depends(_require_auth)])
 async def get_session(session_id: str = PathParam(..., pattern=SESSION_ID_PATTERN)):
+
     """Get session metadata."""
     s = _sessions.get(session_id)
     if s is None:
@@ -346,11 +392,16 @@ async def delete_session(session_id: str = PathParam(..., pattern=SESSION_ID_PAT
     if session_id not in _sessions:
         raise HTTPException(status_code=404, detail="Session not found")
     del _sessions[session_id]
+    _save_sessions()
 
 
-# ---------------------------------------------------------------------------
-# Message endpoints
-# ---------------------------------------------------------------------------
+@app.get("/v1/sessions/{session_id}/history", dependencies=[Depends(_require_auth)])
+async def get_history(session_id: str = PathParam(..., pattern=SESSION_ID_PATTERN)):
+    """Return the persisted message history for a session."""
+    s = _sessions.get(session_id)
+    if s is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return s.get("history", [])
 
 
 @app.post("/v1/sessions/{session_id}/messages", response_model=MessageOut, dependencies=[Depends(_require_auth)])
@@ -443,7 +494,7 @@ if __name__ == "__main__":
     uvicorn.run(
         "server:app",
         host=os.environ.get("HOST", "0.0.0.0"),
-        port=int(os.environ.get("PORT", "8000")),
+        port=int(os.environ.get("PORT", "8971")),
         reload=os.environ.get("RELOAD", "false").lower() == "true",
         log_level="info",
     )
